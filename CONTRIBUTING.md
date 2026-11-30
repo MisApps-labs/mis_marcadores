@@ -40,5 +40,5 @@ Al contribuir aceptas que tu código se publique bajo la licencia **GPL v3 o pos
 1. Actualiza `versionCode` y `versionName` en `app/build.gradle.kts` y añade la entrada en [CHANGELOG.md](CHANGELOG.md).
    Añade también las novedades de la ficha de la tienda en `fastlane/metadata/android/<idioma>/changelogs/<versionCode>.txt` (máx. 500 caracteres).
 2. Crea y sube una etiqueta: `git tag v1.0.0 && git push origin v1.0.0`.
-3. Compila el APK firmado en local (`./gradlew assembleRelease`, ver «Firmar una versión release» en el [README](README.md)) y crea el *release* en GitHub adjuntándolo:
+3. Compila el APK firmado en local (copia `keystore.properties.example` a `keystore.properties`, rellénalo y ejecuta `./gradlew assembleRelease`) y crea el *release* en GitHub adjuntándolo:
    `gh release create v1.0.0 app/build/outputs/apk/release/*.apk --generate-notes`.
