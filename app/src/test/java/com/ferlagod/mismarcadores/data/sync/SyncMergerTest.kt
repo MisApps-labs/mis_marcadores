@@ -61,7 +61,11 @@ class SyncMergerTest {
     @Test
     fun tombstones() {
         val tombstone = RemoteRecord.Tombstone("b1", 5000L)
-        assertEquals(MergeAction.DeleteLocal, SyncMerger.resolveBookmark(bookmark(SyncStatus.SYNCED), tombstone, "e2"))
+        // Visible aquí: a la papelera local, recuperable, sincronizado con la lápida.
+        assertEquals(MergeAction.TrashLocal("e2"), SyncMerger.resolveBookmark(bookmark(SyncStatus.SYNCED), tombstone, "e2"))
+        // Ya en la papelera o pendiente de borrar: se borra.
+        assertEquals(MergeAction.DeleteLocal, SyncMerger.resolveBookmark(bookmark(SyncStatus.SYNCED).copy(isDeleted = true), tombstone, "e2"))
+        assertEquals(MergeAction.DeleteLocal, SyncMerger.resolveBookmark(bookmark(SyncStatus.PENDING_DELETE).copy(isDeleted = true), tombstone, "e2"))
         assertEquals(MergeAction.KeepLocal("e2"), SyncMerger.resolveBookmark(bookmark(SyncStatus.PENDING_UPLOAD), tombstone, "e2"))
         assertEquals(MergeAction.Skip, SyncMerger.resolveBookmark(null, tombstone, "e2"))
     }

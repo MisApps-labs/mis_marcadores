@@ -99,6 +99,16 @@ interface BookmarkDao {
     @Query("UPDATE bookmarks SET remoteEtag = :etag WHERE id = :id")
     suspend fun setRemoteEtag(id: String, etag: String?)
 
+    /**
+     * Otro dispositivo lo borró definitivamente: a la papelera local (recuperable), sincronizado
+     * con la lápida. Si ya estaba en la papelera conserva su fecha.
+     */
+    @Query(
+        "UPDATE bookmarks SET isDeleted = 1, syncStatus = 'SYNCED', remoteEtag = :etag, " +
+            "updatedAt = CASE WHEN isDeleted = 1 THEN updatedAt ELSE :now END WHERE id = :id"
+    )
+    suspend fun trashFromRemote(id: String, etag: String?, now: Long = System.currentTimeMillis())
+
     /** Desapareció del servidor: a la papelera y pendiente de volver a subirse. */
     @Query(
         "UPDATE bookmarks SET isDeleted = 1, syncStatus = 'PENDING_UPLOAD', remoteEtag = NULL, " +

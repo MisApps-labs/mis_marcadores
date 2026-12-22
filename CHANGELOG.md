@@ -1,5 +1,10 @@
 # Changelog
 
+## Sin publicar
+
+- Los marcadores borrados definitivamente en otro dispositivo ya no se resucitan cuando son muchos a la vez: van a la papelera del dispositivo (recuperables) en lugar de volver a subirse. El freno de borrados masivos queda para los ficheros que desaparecen del servidor sin lápida.
+- Sincronización mucho más rápida: descarga y sube varios ficheros a la vez, y no vuelve a escribir en el servidor las lápidas que ya están allí.
+
 ## 1.0.1 — 2026-11-21
 
 - Se elimina el cifrado de extremo a extremo y la contraseña maestra: los marcadores se sincronizan con Nextcloud como JSON legible (formato versión 2). Al actualizar, cada dispositivo vuelve a subir en claro los marcadores que tiene; `keyinfo.json` ya no se usa y puede borrarse.

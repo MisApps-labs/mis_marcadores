@@ -26,12 +26,17 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONException
 import java.net.SocketTimeoutException
@@ -108,6 +113,15 @@ class SyncRepository private constructor(context: Context) {
         const val BOOKMARK_PREFIX = "bookmark_"
         const val JSON_EXT = ".json"
         private const val MAX_ROUNDS = 3
+
+        /**
+         * Peticiones simultáneas al servidor. Cada petición a Nextcloud tarda del orden de un
+         * segundo aunque el fichero sea pequeño; de una en una, cientos de marcadores tardan minutos.
+         */
+        private const val TRANSFER_CONCURRENCY = 6
+
+        /** Ficheros que se descargan antes de aplicarlos: si la sincronización se corta, lo ya aplicado no se repite. */
+        private const val DOWNLOAD_CHUNK = 60
 
         @Volatile
         private var INSTANCE: SyncRepository? = null
@@ -311,14 +325,14 @@ class SyncRepository private constructor(context: Context) {
         val remoteFolders = idsWithPrefix(remote, FOLDER_PREFIX)
         val knownTombstones = tombstoneDao.getAll().associate { it.fileName to it.etag }
 
-        for ((id, meta) in remoteFolders) {
+        val changed = remoteFolders.filter { (id, meta) ->
             val local = folderDao.getFolderById(id)
-            if (local?.remoteEtag != null && local.remoteEtag == meta.etag) continue
-            if (local == null && meta.etag != null && knownTombstones[meta.name] == meta.etag) continue
-
-            val record = downloadRecord(meta.name, onLegacy = { markFolderForOverwrite(id, meta.etag) }) {
-                RemoteCodec.decodeFolder(client.downloadText(meta.name), id)
-            } ?: continue
+            needsDownload(local != null, local?.remoteEtag, meta, knownTombstones)
+        }
+        forEachDownloaded(client, changed) { id, meta, text ->
+            val record = decodeRecord(meta.name, onLegacy = { markFolderForOverwrite(id, meta.etag) }) {
+                RemoteCodec.decodeFolder(text, id)
+            } ?: return@forEachDownloaded
 
             if (record is RemoteRecord.Tombstone) tombstoneDao.upsert(RemoteTombstoneEntity(meta.name, meta.etag))
 
@@ -355,42 +369,46 @@ class SyncRepository private constructor(context: Context) {
         folderDao.deletePermanently(id)
     }
 
-    /** Descarga los marcadores. Las retiradas de marcadores visibles se devuelven para [applyRemovals]. */
-    private suspend fun pullBookmarks(client: WebDavClient, remote: Map<String, RemoteFileMeta>): List<PendingRemoval> {
+    /**
+     * Descarga los marcadores. Los marcadores visibles cuyo fichero ha desaparecido del servidor
+     * sin lápida se devuelven para [applyRemovals].
+     *
+     * Las lápidas (borrados definitivos hechos en otro dispositivo) se aplican aquí: un marcador
+     * visible pasa a la papelera local, recuperable (ver [SyncMerger.resolveBookmark]). No cuentan
+     * para el freno de borrados masivos: son borrados explícitos, no una carpeta remota vaciada,
+     * y frenarlos resucitaba en el servidor lo que el usuario había borrado.
+     */
+    private suspend fun pullBookmarks(client: WebDavClient, remote: Map<String, RemoteFileMeta>): List<String> {
         val remoteBookmarks = idsWithPrefix(remote, BOOKMARK_PREFIX)
         val knownTombstones = tombstoneDao.getAll().associate { it.fileName to it.etag }
 
-        // Retiradas de marcadores visibles: se aplican al final, y solo si no son un borrado en bloque.
-        val pendingRemovals = mutableListOf<PendingRemoval>()
-
-        for ((id, meta) in remoteBookmarks) {
+        val changed = remoteBookmarks.filter { (id, meta) ->
             val local = bookmarkDao.getById(id)
-            if (local?.remoteEtag != null && local.remoteEtag == meta.etag) continue
-            if (local == null && meta.etag != null && knownTombstones[meta.name] == meta.etag) continue
-
-            val record = downloadRecord(meta.name, onLegacy = { markBookmarkForOverwrite(id, meta.etag) }) {
-                RemoteCodec.decodeBookmark(client.downloadText(meta.name), id)
-            } ?: continue
+            needsDownload(local != null, local?.remoteEtag, meta, knownTombstones)
+        }
+        forEachDownloaded(client, changed) { id, meta, text ->
+            val record = decodeRecord(meta.name, onLegacy = { markBookmarkForOverwrite(id, meta.etag) }) {
+                RemoteCodec.decodeBookmark(text, id)
+            } ?: return@forEachDownloaded
 
             if (record is RemoteRecord.Tombstone) tombstoneDao.upsert(RemoteTombstoneEntity(meta.name, meta.etag))
 
             database.withTransaction {
+                // Se decide con el estado actual: pudo editarse mientras se descargaba.
                 val current = bookmarkDao.getById(id)
-                val action = SyncMerger.resolveBookmark(current, record, meta.etag)
-                if (current != null && !current.isDeleted && action is MergeAction.DeleteLocal) {
-                    pendingRemovals += PendingRemoval.Tombstone(id, record, meta.etag)
-                } else {
-                    applyBookmarkAction(id, action)
-                }
+                applyBookmarkAction(id, SyncMerger.resolveBookmark(current, record, meta.etag))
             }
         }
 
+        // Marcadores visibles que desaparecieron sin lápida: se aplican al final, y solo si no
+        // son un borrado en bloque.
+        val missing = mutableListOf<String>()
         for (local in bookmarkDao.getAll()) {
             if (local.id in remoteBookmarks) continue
             when (SyncMerger.resolveMissingRemoteBookmark(local.syncStatus, local.remoteEtag)) {
                 MissingRemoteAction.TRASH_AND_REUPLOAD ->
                     if (local.isDeleted) bookmarkDao.trashForReupload(local.id)
-                    else pendingRemovals += PendingRemoval.Missing(local.id)
+                    else missing += local.id
                 MissingRemoteAction.DELETE_LOCAL -> bookmarkDao.deletePermanently(local.id)
                 MissingRemoteAction.MARK_FOR_UPLOAD -> bookmarkDao.updateSyncStatus(local.id, SyncStatus.PENDING_UPLOAD)
                 MissingRemoteAction.FORGET_ETAG -> bookmarkDao.setRemoteEtag(local.id, null)
@@ -398,22 +416,59 @@ class SyncRepository private constructor(context: Context) {
             }
         }
 
-        return pendingRemovals
+        return missing
+    }
+
+    /** ¿Hay que descargar [meta]? No si ya se tiene esa versión o es una lápida ya vista. */
+    private fun needsDownload(localExists: Boolean, localEtag: String?, meta: RemoteFileMeta, knownTombstones: Map<String, String?>): Boolean {
+        if (localEtag != null && localEtag == meta.etag) return false
+        if (!localExists && meta.etag != null && knownTombstones[meta.name] == meta.etag) return false
+        return true
     }
 
     /**
-     * Aplica las retiradas que pidió el servidor (carpetas desaparecidas y marcadores visibles
-     * borrados o desaparecidos), salvo que sean un borrado en bloque: entonces se conservan y se
-     * vuelven a subir, tanto las carpetas como los marcadores (ver [SyncMerger.isMassRemoval]).
+     * Descarga [files] varios a la vez (ver [TRANSFER_CONCURRENCY]) y llama a [apply] con cada
+     * uno, en orden y de uno en uno. Va por tandas para que, si la sincronización se corta, lo
+     * ya aplicado no se tenga que volver a descargar. Los ficheros que ya no existen se saltan.
      */
-    private suspend fun applyRemovals(folderIds: List<String>, removals: List<PendingRemoval>, remoteFolderFiles: Int) {
-        if (folderIds.isEmpty() && removals.isEmpty()) return
+    private suspend fun forEachDownloaded(
+        client: WebDavClient,
+        files: Map<String, RemoteFileMeta>,
+        apply: suspend (id: String, meta: RemoteFileMeta, text: String) -> Unit
+    ) {
+        val semaphore = Semaphore(TRANSFER_CONCURRENCY)
+        for (chunk in files.entries.chunked(DOWNLOAD_CHUNK)) {
+            val texts = coroutineScope {
+                chunk.map { (_, meta) ->
+                    async { semaphore.withPermit { client.downloadOrNull(meta.name)?.toString(Charsets.UTF_8) } }
+                }.awaitAll()
+            }
+            chunk.forEachIndexed { i, (id, meta) -> texts[i]?.let { apply(id, meta, it) } }
+        }
+    }
 
-        val brake = SyncMerger.isMassRemoval(removals.size, bookmarkDao.countLive()) ||
+    /** Ejecuta [block] con cada elemento, varios a la vez (ver [TRANSFER_CONCURRENCY]). */
+    private suspend fun <T> forEachConcurrently(items: List<T>, block: suspend (T) -> Unit) {
+        if (items.isEmpty()) return
+        val semaphore = Semaphore(TRANSFER_CONCURRENCY)
+        coroutineScope {
+            items.map { item -> async { semaphore.withPermit { block(item) } } }.awaitAll()
+        }
+    }
+
+    /**
+     * Aplica las retiradas que pidió el servidor (carpetas y marcadores visibles cuyo fichero ha
+     * desaparecido), salvo que sean un borrado en bloque: entonces se conservan y se vuelven a
+     * subir, tanto las carpetas como los marcadores (ver [SyncMerger.isMassRemoval]).
+     */
+    private suspend fun applyRemovals(folderIds: List<String>, bookmarkIds: List<String>, remoteFolderFiles: Int) {
+        if (folderIds.isEmpty() && bookmarkIds.isEmpty()) return
+
+        val brake = SyncMerger.isMassRemoval(bookmarkIds.size, bookmarkDao.countLive()) ||
             SyncMerger.isMassFolderRemoval(folderIds.size, folderDao.countLive(), remoteFolderFiles)
 
         if (brake) {
-            Log.w(TAG, "El servidor retiraría ${folderIds.size} carpetas y ${removals.size} marcadores a la vez; se conservan y se vuelven a subir")
+            Log.w(TAG, "El servidor retiraría ${folderIds.size} carpetas y ${bookmarkIds.size} marcadores a la vez; se conservan y se vuelven a subir")
             database.withTransaction {
                 for (id in folderIds) {
                     val current = folderDao.getFolderById(id) ?: continue
@@ -421,15 +476,14 @@ class SyncRepository private constructor(context: Context) {
                     folderDao.setRemoteEtag(id, null)
                     folderDao.updateSyncStatus(id, SyncStatus.PENDING_UPLOAD)
                 }
-                for (removal in removals) {
-                    val current = bookmarkDao.getById(removal.id) ?: continue
+                for (id in bookmarkIds) {
+                    val current = bookmarkDao.getById(id) ?: continue
                     if (current.syncStatus == SyncStatus.PENDING_DELETE) continue
-                    val etag = (removal as? PendingRemoval.Tombstone)?.etag
-                    bookmarkDao.setRemoteEtag(removal.id, etag)
-                    bookmarkDao.updateSyncStatus(removal.id, SyncStatus.PENDING_UPLOAD)
+                    bookmarkDao.setRemoteEtag(id, null)
+                    bookmarkDao.updateSyncStatus(id, SyncStatus.PENDING_UPLOAD)
                 }
             }
-            protectedItems += folderIds.size + removals.size
+            protectedItems += folderIds.size + bookmarkIds.size
             return
         }
 
@@ -443,26 +497,14 @@ class SyncRepository private constructor(context: Context) {
             }
         }
 
-        for (removal in removals) {
+        for (id in bookmarkIds) {
             database.withTransaction {
-                val current = bookmarkDao.getById(removal.id) ?: return@withTransaction
-                when (removal) {
-                    is PendingRemoval.Tombstone ->
-                        applyBookmarkAction(removal.id, SyncMerger.resolveBookmark(current, removal.record, removal.etag))
-                    is PendingRemoval.Missing ->
-                        if (SyncMerger.resolveMissingRemoteBookmark(current.syncStatus, current.remoteEtag) == MissingRemoteAction.TRASH_AND_REUPLOAD) {
-                            bookmarkDao.trashForReupload(current.id)
-                        }
+                val current = bookmarkDao.getById(id) ?: return@withTransaction
+                if (SyncMerger.resolveMissingRemoteBookmark(current.syncStatus, current.remoteEtag) == MissingRemoteAction.TRASH_AND_REUPLOAD) {
+                    bookmarkDao.trashForReupload(current.id)
                 }
             }
         }
-    }
-
-    /** Marcador visible que el servidor quiere retirar; se decide al final de [pullBookmarks]. */
-    private sealed interface PendingRemoval {
-        val id: String
-        class Tombstone(override val id: String, val record: RemoteRecord<BookmarkEntity>, val etag: String?) : PendingRemoval
-        class Missing(override val id: String) : PendingRemoval
     }
 
     private suspend fun applyBookmarkAction(id: String, action: MergeAction<BookmarkEntity>) {
@@ -471,21 +513,20 @@ class SyncRepository private constructor(context: Context) {
             is MergeAction.SaveMerged -> bookmarkDao.upsert(action.entity)
             is MergeAction.KeepLocal -> bookmarkDao.setRemoteEtag(id, action.etag)
             MergeAction.DeleteLocal -> bookmarkDao.deletePermanently(id)
+            is MergeAction.TrashLocal -> bookmarkDao.trashFromRemote(id, action.etag)
             MergeAction.Skip -> Unit
         }
     }
 
     /**
-     * Descarga y descodifica un fichero. Un fichero corrupto o de una versión futura se omite
+     * Descodifica un fichero descargado. Un fichero corrupto o de una versión futura se omite
      * (se cuenta como aviso) en lugar de detener toda la sincronización.
      *
      * Los ficheros cifrados de la versión 1 no se pueden leer: [onLegacy] decide si se
      * sobrescriben con la copia local (devuelve false si este dispositivo no tiene el elemento).
      */
-    private suspend fun <T> downloadRecord(name: String, onLegacy: suspend () -> Boolean, block: suspend () -> T): T? = try {
+    private suspend fun <T> decodeRecord(name: String, onLegacy: suspend () -> Boolean, block: suspend () -> T): T? = try {
         block()
-    } catch (e: WebDavException) {
-        if (e.code == 404) null else throw e
     } catch (_: LegacyEncryptedFileException) {
         if (!onLegacy()) {
             Log.w(TAG, "Fichero cifrado antiguo sin copia local: $name"); warnings++
@@ -520,51 +561,61 @@ class SyncRepository private constructor(context: Context) {
     // ------------------------------------------------------------------
 
     private suspend fun pushFolders(client: WebDavClient, remote: Map<String, RemoteFileMeta>) {
-        for (folder in folderDao.getFoldersBySyncStatus(SyncStatus.PENDING_UPLOAD)) {
+        forEachConcurrently(folderDao.getFoldersBySyncStatus(SyncStatus.PENDING_UPLOAD)) { folder ->
             val name = folderFile(folder.id)
-            val etag = putGuarded(client, name, RemoteCodec.encodeFolder(folder), folder.remoteEtag) ?: continue
+            val etag = putGuarded(client, name, RemoteCodec.encodeFolder(folder), folder.remoteEtag) ?: return@forEachConcurrently
             if (folderDao.markSynced(folder.id, folder.updatedAt, etag.value) == 0) {
                 folderDao.setRemoteEtag(folder.id, etag.value)
             }
         }
 
-        for (folder in folderDao.getFoldersBySyncStatus(SyncStatus.PENDING_DELETE)) {
+        val knownTombstones = tombstoneDao.getAll().associate { it.fileName to it.etag }
+        forEachConcurrently(folderDao.getFoldersBySyncStatus(SyncStatus.PENDING_DELETE)) { folder ->
             val name = folderFile(folder.id)
             val knownEtag = folder.remoteEtag ?: remote[name]?.etag
-            if (knownEtag == null) {
+            if (knownEtag == null || isTombstoneOnServer(name, knownEtag, remote, knownTombstones)) {
                 folderDao.deletePermanently(folder.id)
-                continue
+                return@forEachConcurrently
             }
             val etag = putGuarded(client, name, RemoteCodec.encodeTombstone(RemoteCodec.TYPE_FOLDER, folder.id, folder.updatedAt), knownEtag)
-                ?: continue
+                ?: return@forEachConcurrently
             tombstoneDao.upsert(RemoteTombstoneEntity(name, etag.value))
             folderDao.deletePermanently(folder.id)
         }
     }
 
     private suspend fun pushBookmarks(client: WebDavClient, remote: Map<String, RemoteFileMeta>) {
-        for (bookmark in bookmarkDao.getBySyncStatus(SyncStatus.PENDING_UPLOAD)) {
+        forEachConcurrently(bookmarkDao.getBySyncStatus(SyncStatus.PENDING_UPLOAD)) { bookmark ->
             val name = bookmarkFile(bookmark.id)
-            val etag = putGuarded(client, name, RemoteCodec.encodeBookmark(bookmark), bookmark.remoteEtag) ?: continue
+            val etag = putGuarded(client, name, RemoteCodec.encodeBookmark(bookmark), bookmark.remoteEtag) ?: return@forEachConcurrently
             if (bookmarkDao.markSynced(bookmark.id, bookmark.updatedAt, etag.value) == 0) {
                 // Se editó mientras se subía: sigue pendiente, pero con el ETag nuevo.
                 bookmarkDao.setRemoteEtag(bookmark.id, etag.value)
             }
         }
 
-        for (bookmark in bookmarkDao.getBySyncStatus(SyncStatus.PENDING_DELETE)) {
+        val knownTombstones = tombstoneDao.getAll().associate { it.fileName to it.etag }
+        forEachConcurrently(bookmarkDao.getBySyncStatus(SyncStatus.PENDING_DELETE)) { bookmark ->
             val name = bookmarkFile(bookmark.id)
             val knownEtag = bookmark.remoteEtag ?: remote[name]?.etag
-            if (knownEtag == null) {
+            if (knownEtag == null || isTombstoneOnServer(name, knownEtag, remote, knownTombstones)) {
                 bookmarkDao.deletePermanently(bookmark.id)
-                continue
+                return@forEachConcurrently
             }
             val etag = putGuarded(client, name, RemoteCodec.encodeTombstone(RemoteCodec.TYPE_BOOKMARK, bookmark.id, bookmark.updatedAt), knownEtag)
-                ?: continue
+                ?: return@forEachConcurrently
             tombstoneDao.upsert(RemoteTombstoneEntity(name, etag.value))
             bookmarkDao.deletePermanently(bookmark.id)
         }
     }
+
+    /**
+     * true si en el servidor ya hay una lápida para [name] y es la versión que conocemos (p. ej.
+     * un marcador que llegó a la papelera por un borrado de otro dispositivo y ahora se purga):
+     * no hace falta volver a escribirla.
+     */
+    private fun isTombstoneOnServer(name: String, knownEtag: String, remote: Map<String, RemoteFileMeta>, knownTombstones: Map<String, String?>) =
+        knownTombstones[name] == knownEtag && remote[name]?.etag == knownEtag
 
     /**
      * Borra del servidor las lápidas que este dispositivo ya ha procesado y que tienen más de

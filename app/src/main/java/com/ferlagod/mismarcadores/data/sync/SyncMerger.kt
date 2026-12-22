@@ -17,6 +17,13 @@ sealed interface MergeAction<out T> {
     /** Borrar la fila local. */
     data object DeleteLocal : MergeAction<Nothing>
 
+    /**
+     * Mandar a la papelera local (recuperable) un marcador visible que otro dispositivo borró
+     * definitivamente, y dejarlo sincronizado con la lápida [etag]. Si el usuario lo restaura,
+     * la subida resucita el marcador en el servidor.
+     */
+    data class TrashLocal(val etag: String?) : MergeAction<Nothing>
+
     /** Guardar la versión remota como sincronizada. */
     data class SaveRemote<T>(val entity: T) : MergeAction<T>
 
@@ -58,8 +65,11 @@ object SyncMerger {
                 local == null -> MergeAction.Skip
                 // Cambios locales sin subir: se conservan y resucitan el marcador en el servidor.
                 local.syncStatus == SyncStatus.PENDING_UPLOAD -> MergeAction.KeepLocal(etag)
-                // Borrado definitivo hecho en otro dispositivo.
-                else -> MergeAction.DeleteLocal
+                // Ya estaba en la papelera (o pendiente de borrar): el borrado definitivo se aplica.
+                local.isDeleted || local.syncStatus == SyncStatus.PENDING_DELETE -> MergeAction.DeleteLocal
+                // Visible aquí: este dispositivo no llegó a ver el paso por la papelera. Se manda a
+                // la papelera local para que el usuario pueda recuperarlo.
+                else -> MergeAction.TrashLocal(etag)
             }
 
             is RemoteRecord.Live -> {
