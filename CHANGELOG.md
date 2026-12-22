@@ -1,6 +1,6 @@
 # Changelog
 
-## Sin publicar
+## 1.0.2 — 2026-12-22
 
 - Los marcadores borrados definitivamente en otro dispositivo ya no se resucitan cuando son muchos a la vez: van a la papelera del dispositivo (recuperables) en lugar de volver a subirse. El freno de borrados masivos queda para los ficheros que desaparecen del servidor sin lápida.
 - Sincronización mucho más rápida: descarga y sube varios ficheros a la vez, y no vuelve a escribir en el servidor las lápidas que ya están allí.
