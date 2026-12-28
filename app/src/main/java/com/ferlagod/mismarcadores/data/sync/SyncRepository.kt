@@ -22,6 +22,7 @@ import com.ferlagod.mismarcadores.data.remote.webdav.WebDavClient
 import com.ferlagod.mismarcadores.data.remote.webdav.WebDavException
 import com.ferlagod.mismarcadores.data.remote.webdav.WebDavPreconditionFailedException
 import com.ferlagod.mismarcadores.util.LanguageManager
+import com.ferlagod.mismarcadores.util.NextcloudUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -203,11 +204,7 @@ class SyncRepository private constructor(context: Context) {
 
                 syncMutex.withLock {
                     // Puede ser otra cuenta: se olvida el estado remoto previo.
-                    database.withTransaction {
-                        bookmarkDao.resetSyncMetadata()
-                        folderDao.resetSyncMetadata()
-                        tombstoneDao.clear()
-                    }
+                    forgetRemoteState()
                     authPreferences.saveCredentials(resolved)
                     authPreferences.clearLegacyVault()
                 }
@@ -226,8 +223,7 @@ class SyncRepository private constructor(context: Context) {
     // ==================================================================
 
     suspend fun synchronize(): Result<Unit> = withContext(Dispatchers.IO) {
-        val credentials = authPreferences.getCredentials()
-        if (credentials == null) {
+        if (!authPreferences.hasCredentials()) {
             _syncState.value = SyncState.Idle
             return@withContext Result.success(Unit)
         }
@@ -237,12 +233,14 @@ class SyncRepository private constructor(context: Context) {
         try {
             if (authPreferences.hasLegacyVault()) {
                 // Venía de la versión cifrada: se vuelve a subir todo en claro (ver downloadRecord).
-                database.withTransaction {
-                    bookmarkDao.resetSyncMetadata()
-                    folderDao.resetSyncMetadata()
-                    tombstoneDao.clear()
-                }
+                forgetRemoteState()
                 authPreferences.clearLegacyVault()
+            }
+            // Se leen con el cerrojo tomado: la cuenta pudo cambiar o desconectarse mientras tanto.
+            val credentials = authPreferences.getCredentials()?.let { moveOutOfFilesRoot(it) }
+            if (credentials == null) {
+                _syncState.value = SyncState.Idle
+                return@withContext Result.success(Unit)
             }
             val client = createClient(credentials)
             warnings = 0
@@ -271,6 +269,32 @@ class SyncRepository private constructor(context: Context) {
             syncMutex.unlock()
             servePendingRequest()
         }
+    }
+
+    /** Olvida lo que se sabe del servidor: todo lo local queda pendiente de subir y de fusionar. */
+    private suspend fun forgetRemoteState() {
+        database.withTransaction {
+            bookmarkDao.resetSyncMetadata()
+            folderDao.resetSyncMetadata()
+            tombstoneDao.clear()
+        }
+    }
+
+    /**
+     * Cuentas conectadas antes de la 1.0.1 con la URL WebDAV: sincronizaban en la raíz de los
+     * archivos. Pasan a la carpeta `MisMarcadores` y vuelven a subirlo todo allí; los ficheros de
+     * la raíz no se tocan.
+     *
+     * El estado remoto se olvida antes de guardar la dirección nueva: si se corta entre medias se
+     * repite, y nunca se compara la carpeta nueva con los ETags de la raíz (parecería vaciada).
+     */
+    private suspend fun moveOutOfFilesRoot(credentials: NextcloudCredentials): NextcloudCredentials {
+        if (!NextcloudUrl.isUserFilesRoot(credentials.serverUrl)) return credentials
+        val server = NextcloudUrl.parse(credentials.serverUrl)
+        val moved = credentials.copy(serverUrl = server.serverUrl, userId = server.userId)
+        forgetRemoteState()
+        authPreferences.saveCredentials(moved)
+        return moved
     }
 
     /**

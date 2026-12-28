@@ -53,4 +53,14 @@ object NextcloudUrl {
         }
         return Parsed(url, null)
     }
+
+    /**
+     * true si la dirección guardada es la raíz de los archivos del usuario
+     * (`…/remote.php/dav/files/<usuario>`). Antes de la 1.0.1 se guardaba así al pegar la URL
+     * WebDAV, y los ficheros acababan en la raíz en lugar de en `MisMarcadores`.
+     */
+    fun isUserFilesRoot(serverUrl: String): Boolean {
+        val parsed = parse(serverUrl)
+        return parsed.userId != null && !parsed.serverUrl.contains(DAV_FILES, ignoreCase = true)
+    }
 }

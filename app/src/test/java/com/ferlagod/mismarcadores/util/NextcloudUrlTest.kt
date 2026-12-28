@@ -6,6 +6,8 @@ package com.ferlagod.mismarcadores.util
 
 import com.ferlagod.mismarcadores.util.NextcloudUrl.Parsed
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NextcloudUrlTest {
@@ -32,6 +34,14 @@ class NextcloudUrlTest {
     fun webDavUrlWithSubfolderIsRespected() {
         val url = "https://nube.ejemplo.com/remote.php/dav/files/ana/Copias/Marcadores"
         assertEquals(Parsed(url, "ana"), NextcloudUrl.parse("$url/"))
+    }
+
+    @Test
+    fun onlyTheUserHomeCountsAsFilesRoot() {
+        assertTrue(NextcloudUrl.isUserFilesRoot("https://nube.ejemplo.com/remote.php/dav/files/ana"))
+        assertTrue(NextcloudUrl.isUserFilesRoot("https://ejemplo.com/nextcloud/remote.php/dav/files/ana%40correo.es/"))
+        assertFalse(NextcloudUrl.isUserFilesRoot("https://nube.ejemplo.com/remote.php/dav/files/ana/MisMarcadores"))
+        assertFalse(NextcloudUrl.isUserFilesRoot("https://nube.ejemplo.com"))
     }
 
     @Test
